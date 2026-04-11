@@ -171,7 +171,7 @@ class CRUD():
 
         return data_to_save
     
-    async def save_pdfs_from_discord(self, user, collection_name, pdf):
+    async def save_uploaded_pdfs(self, user, collection_name, pdf):
         print(f"Saving PDFs from {user} to collection {collection_name}")
 
         doc, embedding = pdf

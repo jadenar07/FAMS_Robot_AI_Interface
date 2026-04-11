@@ -13,14 +13,14 @@ import logging
 from router.semanticRouter import create_router
 from router.utterances import create_utterances, UTTERANCES
 from backend.modelsPydantic import (
-    QueryResponse, QueryRequest, UpdateChannelInfo, UpdateChatHistory, 
-    UpdateGuildInfo, UpdateMemberInfo, UpdateChannelList, CollectionCreate
+    QueryResponse, QueryRequest, UpdateSessionInfo, UpdateChatHistory,
+    UpdateOrgInfo, UpdateMemberInfo, UpdateSessionList, CollectionCreate
 )
 from services.queryLangchain import fetchGptResponse
 from services.nlpTools import TextProcessor
 from databases.chroma.crudChroma import CRUD
 from databases.chroma.modelsChroma import (
-    generate_embedding, ChatHistory, GuildInfo, ChannelInfo, MemberInfoChannel, ChannelList
+    generate_embedding, ChatHistory, OrgInfo, SessionInfo, MemberInfoSession, SessionList
 )
 from databases.postgres.crudPostgres import PostgresCRUD
 from utlis.prompts import PROMPTS
@@ -35,6 +35,28 @@ crud = CRUD()
 postgres_crud = PostgresCRUD()
 semantic_router = create_router(crud)
 
+
+@app.on_event("startup")
+async def startup_event():
+    try:
+        # Try to pre-load persisted utterances into the router at startup
+        # UTTERANCES stores a dict in _map; copy it to a plain dict for _setup_routes
+        from router.utterances import UTTERANCES
+        routes = dict(getattr(UTTERANCES, '_map', {}))
+        if routes:
+            logging.info("Scheduling background preload of routes from UTTERANCES on startup")
+            # Run heavy init in a background thread so startup doesn't block
+            import asyncio
+            def _bg_setup():
+                try:
+                    semantic_router._setup_routes(routes)
+                except Exception as e:
+                    logging.error(f"Background route setup failed: {e}")
+
+            asyncio.get_event_loop().create_task(asyncio.to_thread(_bg_setup))
+    except Exception as e:
+        logging.error(f"Failed to preload routes at startup: {e}")
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -43,12 +65,17 @@ async def health():
 async def channel_query(request: QueryRequest):
     try:
         query_embedding = await generate_embedding(request.query)
-        collection_name = f"chat_history_{request.channel_id}"
+        collection_name = f"chat_history_{request.session_id}"
         relevant_docs = await crud.get_data_by_similarity(collection_name, query_embedding, top_k=5)
-        channel_info = await crud.get_data_by_id(f"channel_info_{request.guild_id}", [request.channel_id])
+        session_info = await crud.get_data_by_id(f"session_info_{request.org_id}", [request.session_id])
 
-        content = relevant_docs.get('documents')[0]
-        data = channel_info.get('metadatas')[0]
+        docs = relevant_docs.get('documents', [])
+        content = docs[0] if isinstance(docs, list) and len(docs) > 0 else []
+        if isinstance(content, list):
+            content = content[:3]
+
+        metadata_entries = session_info.get('metadatas', []) if isinstance(session_info, dict) else []
+        data = metadata_entries[0] if metadata_entries else {}
 
         logging.info(f"Relevant messages: {content}")
         logging.info(f"Channel info: {data}")
@@ -56,7 +83,7 @@ async def channel_query(request: QueryRequest):
         # combine the relevant messages and channel info
         combined_data = {
             'relevant_messages': content,
-            'channel_info': channel_info
+            'session_info': data
         }
 
         answer = await fetchGptResponse(request.query, PROMPTS['channel_summarizer'], combined_data)
@@ -86,24 +113,40 @@ async def resource_query(request: QueryRequest):
         # response = await process_query(crud, request)
         logging.info("Attempting to do resource query")
         response = await semantic_router.process_query(request)
-        
+        # handle router errors returned as dicts
+        if isinstance(response, dict) and response.get('error'):
+            logging.error(f"Router error: {response.get('error')}")
+            # If the index isn't ready, return 503 to indicate temporary unavailability
+            if 'Index is not ready' in str(response.get('error')):
+                raise HTTPException(status_code=503, detail=response.get('error'))
+            raise HTTPException(status_code=500, detail=response.get('error'))
+
         # should generate a response based on this
 
         if response is None:
             raise ValueError("Process_query returned none")
     
-        documents = await crud.get_all_documents(response.name)
-
-        relevant_documents = documents.get('documents', [])
-
-        logging.info(f"Relevant documents: {relevant_documents}")
-
+        # Limit the documents sent to the LLM by doing a similarity search
         query = request.query
+        query_embedding = await generate_embedding(query)
+        similar = await crud.get_data_by_similarity(response.name, query_embedding, top_k=3)
+
+        # Chroma returns documents as a list-of-lists for batched queries; extract the first list
+        relevant_documents = []
+        try:
+            docs = similar.get('documents', [])
+            if isinstance(docs, list) and len(docs) > 0:
+                relevant_documents = docs[0]
+        except Exception:
+            relevant_documents = []
+
+        logging.info(f"Relevant documents (top_k=3): {relevant_documents}")
+
         # combine the relevant messages and channel info
         combined_data = {
-            "relevant_docuements": relevant_documents,
+            "relevant_documents": relevant_documents,
             "query": query,
-            "question_type": response 
+            "question_type": getattr(response, 'name', str(response))
         }
 
         answer = await fetchGptResponse(
@@ -125,14 +168,13 @@ async def update_chat_history(request: UpdateChatHistory):
     for _, channel_messages in all_messages.items():
         for message in channel_messages:
             message_info = {
-                "channel_id": message.channel_id,
-                "channel_name": message.channel_name,
+                "session_id": message.session_id,
+                "session_name": message.session_name,
                 "message_id": message.message_id,
                 "author": message.author,
-                "author_id": message.author_id,
+                "user_id": message.user_id,
                 "content": message.content,
                 "timestamp": message.timestamp,
-                "profanity_score": message.profanity_score
             }
             # Pass the chat history to modelsChroma to get document and embedding
             try:
@@ -142,7 +184,7 @@ async def update_chat_history(request: UpdateChatHistory):
                 logging.error(f"Error with updating chat history: {e}")
             
             chat_history.append({
-                "collection_name": f"chat_history_{message_info.get('channel_id')}",
+                "collection_name": f"chat_history_{message_info.get('session_id')}",
                 "document": document,
                 "embedding": embedding
             })
@@ -157,23 +199,23 @@ async def update_chat_history(request: UpdateChatHistory):
     return {"status": "Update complete"}
 
 @app.post('/update_info')
-async def update_info(request: Union[UpdateGuildInfo, UpdateChannelInfo, UpdateMemberInfo, UpdateChannelList]):
+async def update_info(request: Union[UpdateOrgInfo, UpdateSessionInfo, UpdateMemberInfo, UpdateSessionList]):
     try:
-        if isinstance(request, UpdateGuildInfo):
-            collection_name = "guild_info"
-            info = GuildInfo(request.model_dump())
+        if isinstance(request, UpdateOrgInfo):
+            collection_name = "org_info"
+            info = OrgInfo(request.model_dump())
 
-        elif isinstance(request, UpdateChannelInfo):
-            collection_name = f"channel_info_{request.guild_id}"
-            info = ChannelInfo(request.model_dump())
-        
+        elif isinstance(request, UpdateSessionInfo):
+            collection_name = f"session_info_{request.org_id}"
+            info = SessionInfo(request.model_dump())
+
         elif isinstance(request, UpdateMemberInfo):
-            collection_name = f"member_info_{request.channel_id}"
-            info = MemberInfoChannel(request.model_dump())
-        
-        elif isinstance(request, UpdateChannelList):
-            collection_name = f"channel_list_{request.guild_id}"
-            info = ChannelList(request.model_dump())
+            collection_name = f"member_info_{request.session_id}"
+            info = MemberInfoSession(request.model_dump())
+
+        elif isinstance(request, UpdateSessionList):
+            collection_name = f"session_list_{request.org_id}"
+            info = SessionList(request.model_dump())
         
         document, embedding = await info.to_document()
         data = {
@@ -306,7 +348,7 @@ async def upload_multiple_pdfs(files: List[UploadFile] = File(...), collection_n
 
             # lets make it so they have to enter the collection name to upload a pdf
             pdf = (text, file_embeddings)
-            data = await crud.save_pdfs_from_discord(user,collection_name, pdf)
+            data = await crud.save_uploaded_pdfs(user, collection_name, pdf)
 
             chunk_size = 10
             for i in range(0, len(data), chunk_size):
@@ -333,11 +375,17 @@ async def grading_expert(file: UploadFile = File(...)):
             return
         
         
-        rubric_docs = await crud.get_all_documents("grading_expert")
+        # Use similarity search to pick the most relevant rubric items (prevents sending everything)
+        similar = await crud.get_data_by_similarity("grading_expert", file_embeddings, top_k=5)
+        rubric_texts = []
+        try:
+            docs = similar.get('documents', [])
+            if isinstance(docs, list) and len(docs) > 0:
+                rubric_texts = docs[0]
+        except Exception:
+            rubric_texts = []
 
-        rubric_texts = rubric_docs.get('documents', [])
-
-        logging.info(f"Relevant documents: {rubric_texts}")
+        logging.info(f"Relevant rubric documents (top_k=5): {rubric_texts}")
 
         # combine the relevant messages and channel info
         combined_data = {
